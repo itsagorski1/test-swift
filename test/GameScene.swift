@@ -8,6 +8,7 @@
 import SpriteKit
 import GameplayKit
 import AppKit
+import ImageIO
 
 extension SKColor {
     convenience init(hex: Int, alpha: CGFloat = 1.0) {
@@ -53,9 +54,9 @@ enum ComponentType: String {
 
     var size: CGSize {
         switch self {
-        case .networker: return CGSize(width: 160, height: 96)
-        case .computer: return CGSize(width: 256, height: 96)
-        case .printerScannerCopier: return CGSize(width: 224, height: 96)
+        case .networker: return CGSize(width: 192, height: 128)
+        case .computer: return CGSize(width: 256, height: 128)
+        case .printerScannerCopier: return CGSize(width: 256, height: 128)
         case .screen: return CGSize(width: 192, height: 128)
         }
     }
@@ -79,34 +80,71 @@ enum ComponentType: String {
     }
 
     var maxConnections: Int {
-        switch self {
-        case .networker: return 8
-        case .computer: return 3
-        case .printerScannerCopier: return 1
-        case .screen: return 1
-        }
+        portDefinitions.count
     }
 
-    func canWire(to other: ComponentType) -> Bool {
-        switch (self, other) {
-        case (.networker, .networker), (.networker, .computer), (.networker, .printerScannerCopier):
-            return true
-        case (.computer, .networker), (.computer, .printerScannerCopier), (.computer, .screen):
-            return true
-        case (.printerScannerCopier, .networker), (.printerScannerCopier, .computer):
-            return true
-        case (.screen, .computer):
-            return true
-        default:
-            return false
+    var portDefinitions: [ComponentPort] {
+        switch self {
+        case .networker:
+            return [
+                ComponentPort(id: "network-1", kind: .network, title: "NET"),
+                ComponentPort(id: "network-2", kind: .network, title: "NET"),
+                ComponentPort(id: "network-3", kind: .network, title: "NET"),
+                ComponentPort(id: "network-4", kind: .network, title: "NET")
+            ]
+        case .computer:
+            return [
+                ComponentPort(id: "screen-1", kind: .display, title: "SCR"),
+                ComponentPort(id: "network-1", kind: .network, title: "NET"),
+                ComponentPort(id: "printer-1", kind: .peripheral, title: "PRN"),
+                ComponentPort(id: "printer-2", kind: .peripheral, title: "PRN")
+            ]
+        case .printerScannerCopier:
+            return [
+                ComponentPort(id: "network-1", kind: .network, title: "NET"),
+                ComponentPort(id: "computer-1", kind: .peripheral, title: "CPU"),
+                ComponentPort(id: "computer-2", kind: .peripheral, title: "CPU"),
+                ComponentPort(id: "printer-1", kind: .printerLink, title: "PRN")
+            ]
+        case .screen:
+            return [
+                ComponentPort(id: "screen-1", kind: .display, title: "SCR"),
+                ComponentPort(id: "screen-2", kind: .display, title: "SCR"),
+                ComponentPort(id: "screen-3", kind: .display, title: "SCR"),
+                ComponentPort(id: "screen-4", kind: .display, title: "SCR")
+            ]
         }
     }
 }
 
+enum PortKind: String {
+    case network
+    case display
+    case peripheral
+    case printerLink
+
+    func canConnect(to other: PortKind) -> Bool {
+        self == other
+    }
+}
+
+struct ComponentPort {
+    let id: String
+    let kind: PortKind
+    let title: String
+}
+
 struct WireConnection {
     let from: SKShapeNode
+    let fromPortID: String
     let to: SKShapeNode
+    let toPortID: String
     let node: SKShapeNode
+}
+
+struct PendingWireSelection {
+    let component: SKShapeNode
+    let portID: String
 }
 
 class GameScene: SKScene, NSTextFieldDelegate {
@@ -119,32 +157,21 @@ class GameScene: SKScene, NSTextFieldDelegate {
     private var lineNode : SKShapeNode?
     private let gridSize: CGFloat = 32
     private var wires = [WireConnection]()
-    private var pendingWireStart: SKShapeNode? = nil
+    private var pendingWireStart: PendingWireSelection? = nil
     private var nextComponentID = 1
+    private var connectedScreenTextures: [SKTexture]? = nil
+    private var isLoadingConnectedScreenGIF = false
+    private var connectedScreenGIFLoadFailed = false
+    private let connectedScreenGIFURL = URL(string: "https://i.pinimg.com/originals/89/5c/e7/895ce751ba0379700381d17a67086931.gif")!
+    private var hasShownRickroll = false
     
-    let widthField = NSTextField()
-    let textField = NSTextField()
-    var text = ""
-    var width = 50 // Default width to 50 so it's visible right away
     var selectedComponentType: ComponentType = .networker
     
     // --- SELECTION & DRAG TRACKING VARIABLES ---
     private var selectedNode: SKShapeNode? = nil
     private var isDragging = false
     
-    func setupLengthInput(in view: SKView) {
-        widthField.frame = CGRect(x: 20, y: 60, width: 80, height: 25)
-        widthField.placeholderString = "Length"
-        widthField.font = NSFont.systemFont(ofSize: 13)
-        widthField.alignment = .center
-        widthField.isBezeled = true
-        widthField.bezelStyle = .roundedBezel
-        widthField.delegate = self
-        view.addSubview(widthField)
-    }
-    
     override func willMove(from view: SKView) {
-        widthField.removeFromSuperview()
         button1.removeFromSuperview()
         button2.removeFromSuperview()
         button3.removeFromSuperview()
@@ -152,16 +179,6 @@ class GameScene: SKScene, NSTextFieldDelegate {
         computerButton.removeFromSuperview()
         printerButton.removeFromSuperview()
         screenButton.removeFromSuperview()
-    }
-    func setupTextField(in view: SKView, at pos: CGPoint) {
-        textField.frame = CGRect(x: pos.x, y: pos.y, width: 80, height: 25)
-        textField.placeholderString = "Length"
-        textField.font = NSFont.systemFont(ofSize: 13)
-        textField.alignment = .center
-        textField.isBezeled = true
-        textField.bezelStyle = .roundedBezel
-        textField.delegate = self
-        view.addSubview(textField)
     }
     
     // 1. Force the Mac window to drop focus when you hit Return/Enter
@@ -173,43 +190,6 @@ class GameScene: SKScene, NSTextFieldDelegate {
         return false
     }
     
-    // 2. This updates your numeric values after the user finishes editing a field.
-    func controlTextDidEndEditing(_ obj: Notification) {
-        guard let textField = obj.object as? NSTextField else { return }
-        if textField === self.textField { text = textField.stringValue; print("text made") }
-        guard let value = Int(textField.stringValue) else {
-            print("Please enter a valid whole number.")
-            textField.stringValue = ""
-            return
-        }
-        
-        if textField === widthField {
-            width = value
-            print("Width updated to: \(value)")
-            redrawLine()
-        }
-        
-        textField.stringValue = ""
-    }
-    
-    // 3. This function dynamically redraws the master line template path
-    func redrawLine() {
-        if self.lineNode == nil {
-            self.lineNode = SKShapeNode()
-            // Hide the original offscreen so it doesn't clutter your scene center
-            self.lineNode?.position = CGPoint(x: -9999, y: -9999)
-            self.addChild(self.lineNode!)
-        }
-        
-        // Build a fresh visible bounding rectangle path using your custom input width
-        let rectPath = CGPath(rect: CGRect(x: CGFloat(-self.width / 2), y: -10, width: CGFloat(self.width), height: 20), transform: nil)
-        
-        self.lineNode?.path = rectPath
-        self.lineNode?.lineWidth = 2.5
-        self.lineNode?.fillColor = SKColor.white  // Essential for visibility!
-        self.lineNode?.strokeColor = SKColor.white
-    }
-    
     override func sceneDidLoad() {
         self.lastUpdateTime = 0
         
@@ -218,9 +198,6 @@ class GameScene: SKScene, NSTextFieldDelegate {
             label.alpha = 0.0
             label.run(SKAction.fadeIn(withDuration: 2.0))
         }
-        
-        // Render your master template at starting defaults
-        redrawLine()
     }
 
     override func didChangeSize(_ oldSize: CGSize) {
@@ -333,12 +310,20 @@ class GameScene: SKScene, NSTextFieldDelegate {
         statusLabel.position = CGPoint(x: 0, y: -type.size.height / 2 + 12)
 
         if type == .screen {
-            let screenFace = SKShapeNode(rectOf: CGSize(width: type.size.width - 24, height: 38), cornerRadius: 5)
+            let screenFaceSize = CGSize(width: type.size.width - 56, height: 72)
+            let screenFace = SKShapeNode(rectOf: screenFaceSize, cornerRadius: 5)
             screenFace.fillColor = SKColor(hex: 0x081C15)
             screenFace.strokeColor = SKColor(hex: 0x95D5B2)
             screenFace.lineWidth = 1.5
-            screenFace.position = CGPoint(x: 0, y: 12)
+            screenFace.position = CGPoint(x: -16, y: 14)
             screenFace.name = "screenFace"
+
+            let screenSprite = SKSpriteNode(color: SKColor.black, size: CGSize(width: screenFaceSize.width - 10, height: screenFaceSize.height - 10))
+            screenSprite.name = "screenGif"
+            screenSprite.position = CGPoint.zero
+            screenSprite.zPosition = 1
+            screenSprite.isHidden = true
+            screenFace.addChild(screenSprite)
 
             let screenText = SKLabelNode(text: "No signal")
             screenText.name = "screenText"
@@ -348,18 +333,58 @@ class GameScene: SKScene, NSTextFieldDelegate {
             screenText.verticalAlignmentMode = .center
             screenText.horizontalAlignmentMode = .center
             screenText.position = CGPoint.zero
+            screenText.zPosition = 2
             screenFace.addChild(screenText)
             component.addChild(screenFace)
 
-            titleLabel.position = CGPoint(x: 0, y: -16)
+            titleLabel.position = CGPoint(x: -16, y: -38)
             subtitleLabel.isHidden = true
         }
 
         component.addChild(titleLabel)
         component.addChild(subtitleLabel)
         component.addChild(statusLabel)
+        addPorts(to: component, type: type)
         self.addChild(component)
         updateNetworkStatus()
+    }
+
+    func addPorts(to component: SKShapeNode, type: ComponentType) {
+        for (portDefinition, position) in portPositions(for: type) {
+            let portNode = SKShapeNode(circleOfRadius: 6)
+            portNode.name = "port:\(portDefinition.id)"
+            portNode.position = position
+            portNode.zPosition = 40
+            portNode.lineWidth = 2
+            portNode.fillColor = SKColor.black
+            portNode.strokeColor = type.strokeColor
+            portNode.userData = NSMutableDictionary()
+            portNode.userData?["portID"] = portDefinition.id
+            portNode.userData?["portKind"] = portDefinition.kind.rawValue
+            component.addChild(portNode)
+
+            let label = SKLabelNode(text: portDefinition.title)
+            label.fontName = "Menlo-Bold"
+            label.fontSize = 7
+            label.fontColor = SKColor(white: 0.85, alpha: 1)
+            label.verticalAlignmentMode = .center
+            label.horizontalAlignmentMode = .right
+            label.position = CGPoint(x: position.x - 12, y: position.y)
+            label.zPosition = 41
+            component.addChild(label)
+        }
+    }
+
+    func portPositions(for type: ComponentType) -> [(ComponentPort, CGPoint)] {
+        let halfWidth = type.size.width / 2
+        let halfHeight = type.size.height / 2
+        let ports = type.portDefinitions
+        let startY = halfHeight
+
+        return ports.enumerated().map { index, port in
+            let y = startY - CGFloat(index) * gridSize
+            return (port, CGPoint(x: halfWidth, y: y))
+        }
     }
 
     func rememberDefaultStroke(for node: SKShapeNode) {
@@ -385,6 +410,29 @@ class GameScene: SKScene, NSTextFieldDelegate {
         return nil
     }
 
+    func portSelection(from node: SKNode) -> PendingWireSelection? {
+        var currentNode: SKNode? = node
+        var portID: String? = nil
+
+        while let nodeToCheck = currentNode {
+            if portID == nil,
+               let name = nodeToCheck.name,
+               name.hasPrefix("port:") {
+                portID = String(name.dropFirst("port:".count))
+            }
+
+            if let shape = nodeToCheck as? SKShapeNode,
+               shape.name == "clone",
+               let id = portID {
+                return PendingWireSelection(component: shape, portID: id)
+            }
+
+            currentNode = nodeToCheck.parent
+        }
+
+        return nil
+    }
+
     func componentType(for node: SKShapeNode) -> ComponentType? {
         guard let rawValue = node.userData?["componentType"] as? String else { return nil }
         return ComponentType(rawValue: rawValue)
@@ -396,62 +444,112 @@ class GameScene: SKScene, NSTextFieldDelegate {
 
     func handleWireClick(at position: CGPoint) {
         let clickedNodes = nodes(at: position)
-        guard let clickedComponent = clickedNodes.compactMap({ selectableShape(from: $0) }).first,
-              componentType(for: clickedComponent) != nil else {
-            restoreDefaultStroke(for: pendingWireStart)
-            pendingWireStart = nil
+        guard let clickedPort = clickedNodes.compactMap({ portSelection(from: $0) }).first,
+              componentType(for: clickedPort.component) != nil else {
+            clearPendingWireStart()
             return
         }
 
         if pendingWireStart == nil {
-            pendingWireStart = clickedComponent
-            clickedComponent.strokeColor = SKColor.yellow
+            pendingWireStart = clickedPort
+            clickedPort.component.strokeColor = SKColor.yellow
+            setPortHighlight(on: clickedPort, highlighted: true)
             return
         }
 
         guard let start = pendingWireStart else { return }
-        if start == clickedComponent {
-            restoreDefaultStroke(for: start)
-            pendingWireStart = nil
+        if start.component == clickedPort.component && start.portID == clickedPort.portID {
+            clearPendingWireStart()
             return
         }
 
-        if canCreateWire(from: start, to: clickedComponent) {
-            createWire(from: start, to: clickedComponent)
+        if canCreateWire(from: start, to: clickedPort) {
+            createWire(from: start, to: clickedPort)
         }
 
-        restoreDefaultStroke(for: start)
-        pendingWireStart = nil
+        clearPendingWireStart()
     }
 
-    func canCreateWire(from first: SKShapeNode, to second: SKShapeNode) -> Bool {
-        guard let firstType = componentType(for: first), let secondType = componentType(for: second) else {
+    func clearPendingWireStart() {
+        guard let pendingWireStart = pendingWireStart else { return }
+        restoreDefaultStroke(for: pendingWireStart.component)
+        self.pendingWireStart = nil
+        updatePortStates()
+    }
+
+    func setPortHighlight(on selection: PendingWireSelection, highlighted: Bool) {
+        guard let port = selection.component.childNode(withName: "port:\(selection.portID)") as? SKShapeNode else { return }
+        port.fillColor = highlighted ? SKColor.yellow : SKColor.black
+    }
+
+    func canCreateWire(from first: PendingWireSelection, to second: PendingWireSelection) -> Bool {
+        guard let firstType = componentType(for: first.component), let secondType = componentType(for: second.component) else {
             return false
         }
 
-        if wires.contains(where: { ($0.from == first && $0.to == second) || ($0.from == second && $0.to == first) }) {
+        if first.component == second.component {
+            print("Choose ports on two different components.")
+            return false
+        }
+
+        if isPortUsed(first.portID, on: first.component) || isPortUsed(second.portID, on: second.component) {
+            print("That port is already in use.")
+            return false
+        }
+
+        if wires.contains(where: { ($0.from == first.component && $0.to == second.component) || ($0.from == second.component && $0.to == first.component) }) {
             print("Those components are already wired together.")
             return false
         }
 
-        if connectionCount(for: first) >= firstType.maxConnections || connectionCount(for: second) >= secondType.maxConnections {
+        if connectionCount(for: first.component) >= firstType.maxConnections || connectionCount(for: second.component) >= secondType.maxConnections {
             print("One of those components has no free ports.")
             return false
         }
 
-        if firstType.canWire(to: secondType) || secondType.canWire(to: firstType) {
+        if canConnectPorts(first, firstType: firstType, second, secondType: secondType) {
             return true
         }
 
-        print("That wiring does not make sense for these component types.")
+        print("Those port types do not belong together.")
         return false
+    }
+
+    func canConnectPorts(_ first: PendingWireSelection, firstType: ComponentType, _ second: PendingWireSelection, secondType: ComponentType) -> Bool {
+        guard let firstKind = portKind(first.portID, on: firstType),
+              let secondKind = portKind(second.portID, on: secondType),
+              firstKind.canConnect(to: secondKind) else {
+            return false
+        }
+
+        switch firstKind {
+        case .network:
+            return firstType == .networker || secondType == .networker
+        case .display:
+            return [firstType, secondType].contains(.computer) && [firstType, secondType].contains(.screen)
+        case .peripheral:
+            return [firstType, secondType].contains(.computer) && [firstType, secondType].contains(.printerScannerCopier)
+        case .printerLink:
+            return firstType == .printerScannerCopier && secondType == .printerScannerCopier
+        }
+    }
+
+    func portKind(_ portID: String, on type: ComponentType) -> PortKind? {
+        type.portDefinitions.first(where: { $0.id == portID })?.kind
+    }
+
+    func isPortUsed(_ portID: String, on component: SKShapeNode) -> Bool {
+        wires.contains { wire in
+            (wire.from == component && wire.fromPortID == portID) ||
+            (wire.to == component && wire.toPortID == portID)
+        }
     }
 
     func connectionCount(for component: SKShapeNode) -> Int {
         wires.filter { $0.from == component || $0.to == component }.count
     }
 
-    func createWire(from first: SKShapeNode, to second: SKShapeNode) {
+    func createWire(from first: PendingWireSelection, to second: PendingWireSelection) {
         let wire = SKShapeNode()
         wire.name = "wire"
         wire.zPosition = 1
@@ -460,15 +558,35 @@ class GameScene: SKScene, NSTextFieldDelegate {
         wire.lineCap = .round
         addChild(wire)
 
-        let connection = WireConnection(from: first, to: second, node: wire)
+        let connection = WireConnection(
+            from: first.component,
+            fromPortID: first.portID,
+            to: second.component,
+            toPortID: second.portID,
+            node: wire
+        )
         wires.append(connection)
         updateWire(connection)
         updateNetworkStatus()
+        updatePortStates()
+        showRickrollIfNeeded(for: connection)
+    }
+
+    func showRickrollIfNeeded(for connection: WireConnection) {
+        guard isScreenComputerConnection(connection) else { return }
+        showRickroll()
+    }
+
+    func isScreenComputerConnection(_ connection: WireConnection) -> Bool {
+        let fromType = componentType(for: connection.from)
+        let toType = componentType(for: connection.to)
+        return (fromType == .screen && toType == .computer) ||
+            (fromType == .computer && toType == .screen)
     }
 
     func updateWire(_ connection: WireConnection) {
         let path = CGMutablePath()
-        let points = shortestGridWirePath(from: connection.from, to: connection.to)
+        let points = shortestGridWirePath(for: connection)
         guard let firstPoint = points.first else { return }
         path.move(to: firstPoint)
         for point in points.dropFirst() {
@@ -477,9 +595,9 @@ class GameScene: SKScene, NSTextFieldDelegate {
         connection.node.path = path
     }
 
-    func shortestGridWirePath(from first: SKShapeNode, to second: SKShapeNode) -> [CGPoint] {
-        let start = wirePort(from: first, toward: second)
-        let end = wirePort(from: second, toward: first)
+    func shortestGridWirePath(for connection: WireConnection) -> [CGPoint] {
+        let start = portWorldPosition(connection.fromPortID, on: connection.from)
+        let end = portWorldPosition(connection.toPortID, on: connection.to)
         let horizontalFirst = [
             start,
             CGPoint(x: end.x, y: start.y),
@@ -494,28 +612,11 @@ class GameScene: SKScene, NSTextFieldDelegate {
         return pathLength(horizontalFirst) <= pathLength(verticalFirst) ? horizontalFirst : verticalFirst
     }
 
-    func wirePort(from component: SKShapeNode, toward otherComponent: SKShapeNode) -> CGPoint {
-        guard let type = componentType(for: component) else { return snapToGrid(component.position) }
-
-        let halfWidth = type.size.width / 2
-        let halfHeight = type.size.height / 2
-        let dx = otherComponent.position.x - component.position.x
-        let dy = otherComponent.position.y - component.position.y
-        let rawPort: CGPoint
-
-        if abs(dx) >= abs(dy) {
-            rawPort = CGPoint(
-                x: component.position.x + (dx >= 0 ? halfWidth : -halfWidth),
-                y: component.position.y
-            )
-        } else {
-            rawPort = CGPoint(
-                x: component.position.x,
-                y: component.position.y + (dy >= 0 ? halfHeight : -halfHeight)
-            )
+    func portWorldPosition(_ portID: String, on component: SKShapeNode) -> CGPoint {
+        guard let port = component.childNode(withName: "port:\(portID)") else {
+            return snapToGrid(component.position)
         }
-
-        return snapToGrid(rawPort)
+        return component.convert(port.position, to: self)
     }
 
     func pathLength(_ points: [CGPoint]) -> CGFloat {
@@ -540,7 +641,22 @@ class GameScene: SKScene, NSTextFieldDelegate {
             wire.node.removeFromParent()
         }
         wires.removeAll { $0.from == component || $0.to == component }
+        updatePortStates()
         updateNetworkStatus()
+    }
+
+    func updatePortStates() {
+        for component in allComponents() {
+            guard let type = componentType(for: component) else { continue }
+            for (portDefinition, _) in portPositions(for: type) {
+                guard let port = component.childNode(withName: "port:\(portDefinition.id)") as? SKShapeNode else { continue }
+                port.fillColor = isPortUsed(portDefinition.id, on: component) ? SKColor(hex: 0x2A9D8F) : SKColor.black
+            }
+        }
+
+        if let pendingWireStart = pendingWireStart {
+            setPortHighlight(on: pendingWireStart, highlighted: true)
+        }
     }
 
     func connectedComponents(to component: SKShapeNode) -> [SKShapeNode] {
@@ -548,6 +664,31 @@ class GameScene: SKScene, NSTextFieldDelegate {
             if wire.from == component { return wire.to }
             if wire.to == component { return wire.from }
             return nil
+        }
+    }
+
+    func hasConnection(from component: SKShapeNode, using kind: PortKind, to otherType: ComponentType? = nil) -> Bool {
+        guard let type = componentType(for: component) else { return false }
+
+        return wires.contains { wire in
+            let ownPortID: String
+            let otherComponent: SKShapeNode
+
+            if wire.from == component {
+                ownPortID = wire.fromPortID
+                otherComponent = wire.to
+            } else if wire.to == component {
+                ownPortID = wire.toPortID
+                otherComponent = wire.from
+            } else {
+                return false
+            }
+
+            guard portKind(ownPortID, on: type) == kind else { return false }
+            if let otherType = otherType {
+                return componentType(for: otherComponent) == otherType
+            }
+            return true
         }
     }
 
@@ -560,22 +701,38 @@ class GameScene: SKScene, NSTextFieldDelegate {
         for component in components {
             guard let type = componentType(for: component) else { continue }
             let neighbors = connectedComponents(to: component)
-            let neighborTypes = neighbors.compactMap { componentType(for: $0) }
             let isWorking: Bool
 
             switch type {
             case .networker:
-                isWorking = !neighbors.isEmpty
+                isWorking = hasConnection(from: component, using: .network)
             case .computer:
-                isWorking = neighborTypes.contains(.networker)
+                isWorking = hasConnection(from: component, using: .network, to: .networker)
             case .printerScannerCopier:
-                isWorking = neighborTypes.contains(.networker) || neighborTypes.contains(.computer)
+                isWorking = hasConnection(from: component, using: .network, to: .networker) ||
+                    hasConnection(from: component, using: .peripheral, to: .computer) ||
+                    hasConnection(from: component, using: .printerLink, to: .printerScannerCopier)
             case .screen:
-                isWorking = neighborTypes.contains(.computer)
+                isWorking = hasConnection(from: component, using: .display, to: .computer)
             }
 
-            setStatus(isWorking ? "online" : "offline", for: component, working: isWorking)
+            setStatus(statusText(for: type, component: component, isWorking: isWorking), for: component, working: isWorking)
             updateScreen(component, isWorking: isWorking, neighbors: neighbors)
+        }
+    }
+
+    func statusText(for type: ComponentType, component: SKShapeNode, isWorking: Bool) -> String {
+        if !isWorking { return "offline" }
+
+        switch type {
+        case .printerScannerCopier:
+            if hasConnection(from: component, using: .network, to: .networker) { return "networked" }
+            if hasConnection(from: component, using: .peripheral, to: .computer) { return "local" }
+            return "linked"
+        case .screen:
+            return "signal"
+        default:
+            return "online"
         }
     }
 
@@ -587,13 +744,121 @@ class GameScene: SKScene, NSTextFieldDelegate {
 
     func updateScreen(_ component: SKShapeNode, isWorking: Bool, neighbors: [SKShapeNode]) {
         guard componentType(for: component) == .screen,
-              let screenText = component.childNode(withName: "//screenText") as? SKLabelNode else { return }
+              let screenText = component.childNode(withName: "//screenText") as? SKLabelNode,
+              let screenSprite = component.childNode(withName: "//screenGif") as? SKSpriteNode else { return }
 
-        if isWorking, let computer = neighbors.first(where: { componentType(for: $0) == .computer }) {
-            screenText.text = "Computer #\(componentID(for: computer))"
+        if isWorking, neighbors.contains(where: { componentType(for: $0) == .computer }) {
+            if runConnectedScreenGIF(on: screenSprite) {
+                screenText.isHidden = true
+                screenSprite.isHidden = false
+            } else {
+                screenText.text = connectedScreenGIFLoadFailed ? "GIF unavailable" : "Loading..."
+                screenText.isHidden = false
+                screenSprite.isHidden = true
+            }
         } else {
             screenText.text = "No signal"
+            screenText.isHidden = false
+            screenSprite.isHidden = true
+            screenSprite.removeAction(forKey: "connectedScreenGIF")
         }
+    }
+
+    func showRickroll() {
+        if hasShownRickroll { return }
+        hasShownRickroll = true
+
+        setBoardHidden(true)
+
+        pendingWireStart = nil
+        selectedNode = nil
+        isDragging = false
+
+        let rickrollLabel = SKLabelNode(text: "You Just Got Rickrolled! ;'D")
+        rickrollLabel.name = "rickrollLabel"
+        rickrollLabel.position = CGPoint(x: self.frame.midX, y: self.frame.midY)
+        rickrollLabel.fontColor = .white
+        rickrollLabel.fontSize = 100
+        rickrollLabel.fontName = "Helvetica-Bold"
+        rickrollLabel.zPosition = 1000
+        self.addChild(rickrollLabel)
+
+        run(SKAction.sequence([
+            SKAction.wait(forDuration: 5.0),
+            SKAction.run { [weak self] in
+                guard let self = self else { return }
+                rickrollLabel.removeFromParent()
+                self.setBoardHidden(false)
+            }
+        ]))
+    }
+
+    func setBoardHidden(_ hidden: Bool) {
+        button1.isHidden = hidden
+        button2.isHidden = hidden
+        button3.isHidden = hidden
+        networkerButton.isHidden = hidden
+        computerButton.isHidden = hidden
+        printerButton.isHidden = hidden
+        screenButton.isHidden = hidden
+
+        childNode(withName: "grid")?.isHidden = hidden
+
+        for component in allComponents() {
+            component.isHidden = hidden
+        }
+
+        for wire in wires {
+            wire.node.isHidden = hidden
+        }
+    }
+
+    func runConnectedScreenGIF(on sprite: SKSpriteNode) -> Bool {
+        if sprite.action(forKey: "connectedScreenGIF") != nil { return true }
+
+        if let textures = connectedScreenTextures, !textures.isEmpty {
+            sprite.texture = textures.first
+            sprite.run(SKAction.repeatForever(SKAction.animate(with: textures, timePerFrame: 0.08)), withKey: "connectedScreenGIF")
+            return true
+        }
+
+        loadConnectedScreenGIF()
+        return false
+    }
+
+    func loadConnectedScreenGIF() {
+        if isLoadingConnectedScreenGIF || connectedScreenGIFLoadFailed { return }
+        isLoadingConnectedScreenGIF = true
+
+        URLSession.shared.dataTask(with: connectedScreenGIFURL) { [weak self] data, _, error in
+            guard let self = self else { return }
+            let textures = data.flatMap { self.gifTextures(from: $0) } ?? []
+
+            DispatchQueue.main.async {
+                self.connectedScreenTextures = textures
+                self.isLoadingConnectedScreenGIF = false
+                self.connectedScreenGIFLoadFailed = textures.isEmpty
+                if let error = error {
+                    print("Could not load connected screen GIF: \(error.localizedDescription)")
+                }
+                self.updateNetworkStatus()
+            }
+        }.resume()
+    }
+
+    func gifTextures(from data: Data) -> [SKTexture] {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return [] }
+        let frameCount = CGImageSourceGetCount(source)
+        var textures = [SKTexture]()
+
+        for index in 0..<frameCount {
+            guard let cgImage = CGImageSourceCreateImageAtIndex(source, index, nil) else { continue }
+            let texture = SKTexture(cgImage: cgImage)
+            texture.filteringMode = .nearest
+            textures.append(texture)
+        }
+
+        return textures
     }
     
     // --- UPDATED MOUSE ACTIONS ---
@@ -696,8 +961,6 @@ class GameScene: SKScene, NSTextFieldDelegate {
     var screenButton = NSButton()
     
     override func didMove(to view: SKView) {
-        setupLengthInput(in: view)
-        widthField.isHidden = true
         drawGrid()
         
         // 1. Create Button 1 (Starts Active/Latched)
@@ -790,26 +1053,18 @@ class GameScene: SKScene, NSTextFieldDelegate {
     func mode(mode : String!) {
         if mode == "b" {
             print("Component-create mode: \(selectedComponentType.title)")
-            widthField.isHidden = true
             restoreDefaultStroke(for: selectedNode)
-            restoreDefaultStroke(for: pendingWireStart)
-            pendingWireStart = nil
+            clearPendingWireStart()
             selectedNode = nil
             isDragging = false
         } else if mode == "s" {
             print("select mode")
-            widthField.isHidden = true
-            restoreDefaultStroke(for: pendingWireStart)
-            pendingWireStart = nil
+            clearPendingWireStart()
         } else if mode == "c" {
             print("wire mode")
-            widthField.isHidden = true
             restoreDefaultStroke(for: selectedNode)
             selectedNode = nil
             isDragging = false
         }
-    }
-    func addText(in view: SKView, with event: NSEvent) {
-        
     }
 }
